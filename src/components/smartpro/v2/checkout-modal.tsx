@@ -11,6 +11,8 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { useStore } from "@/lib/smartpro-store";
+import { isBackendEnabled } from "@/lib/supabase-client";
+import { createManualInvoiceFn } from "@/lib/checkout.functions";
 import {
   findVoucher,
   genUniqueCode,
@@ -39,6 +41,8 @@ export function CheckoutModal({
   const [done, setDone] = useState<Transaction | null>(null);
   const [voucherCode, setVoucherCode] = useState("");
   const [voucherError, setVoucherError] = useState("");
+  const [serverError, setServerError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
 
   const activeVoucher = useMemo(() => {
     const found = findVoucher(state.vouchers, voucherCode);
@@ -92,7 +96,115 @@ export function CheckoutModal({
     setVoucherError("");
   };
 
-  const submit = () => {
+  /**
+   * Two code paths, chosen at runtime:
+   *
+   *   backend enabled -> createManualInvoiceFn. Totals, the unique code and the
+   *                      transaction status are computed server-side; this
+   *                      component only sends product ids, quantities and the
+   *                      date range. Nothing price-like is trusted from here.
+   *   backend absent  -> the original local demo flow, unchanged.
+   */
+  const submit = async () => {
+    setServerError("");
+
+    const today = new Date().toISOString().slice(0, 10);
+    const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+
+    if (isBackendEnabled()) {
+      if (!currentUser) {
+        setServerError("Silakan masuk terlebih dahulu.");
+        return;
+      }
+      // Every line must carry a real product id. Bundle lines use
+      // key "bundle:<id>" and have no productId, so sending them would post a
+      // non-UUID and fail server-side with a confusing error. Refuse early with
+      // a message the customer can act on.
+      const missingProduct = state.cart.find((l) => !l.productId);
+      if (missingProduct) {
+        setServerError(
+          "Paket bundling belum bisa dipesan online. Silakan pesan perangkat secara terpisah atau hubungi admin.",
+        );
+        return;
+      }
+
+      setSubmitting(true);
+      try {
+        const { getBrowserClient } = await import("@/lib/supabase-client");
+        const { data: sess } = await getBrowserClient().auth.getSession();
+        const accessToken = sess.session?.access_token;
+        if (!accessToken) {
+          setServerError("Sesi berakhir. Silakan masuk kembali.");
+          return;
+        }
+
+        const result = await createManualInvoiceFn({
+          data: {
+            accessToken,
+            startDate: today,
+            endDate: tomorrow,
+            lines: state.cart.map((line) => ({
+              productId: line.productId as string,
+              duration: line.duration,
+              quantity: line.quantity,
+            })),
+            ...(activeVoucher?.code ? { voucherCode: activeVoucher.code } : {}),
+            ...(pointsToRedeem > 0 ? { redeemPoints: pointsToRedeem } : {}),
+            useDp: stage === "DP",
+          },
+        });
+
+        if (!result.ok) {
+          setServerError(result.error);
+          return;
+        }
+
+        // Server is the source of truth for every figure shown below.
+        const inv = result.invoice;
+        const local: Transaction = {
+          id: inv.transactionId,
+          code: inv.code,
+          customerId: currentUser.id,
+          customerName: currentUser.name,
+          customerPhone: currentUser.phone,
+          lines: state.cart.map((line) => ({
+            key: line.key,
+            name: line.name,
+            duration: line.duration,
+            price: line.price,
+            quantity: line.quantity,
+            rewardPoints: line.rewardPoints,
+          })),
+          startDate: today,
+          endDate: tomorrow,
+          subtotal: totals.subtotal,
+          pointsDiscount: totals.pointsDiscount,
+          total: inv.total,
+          pointsRedeemed: pointsToRedeem,
+          pointsEarned: totals.rewardPoints,
+          dpAmount: totals.dpAmount,
+          remainingAmount: totals.remainingAmount,
+          method,
+          uniqueCode: inv.uniqueCode,
+          ...(activeVoucher?.code ? { voucherCode: activeVoucher.code } : {}),
+          voucherDiscount: totals.voucherDiscount,
+          vipDiscount: totals.vipDiscount,
+          status: "Menunggu Pembayaran",
+          pickupStatus: "Belum",
+          createdAt: new Date().toISOString(),
+        } as Transaction;
+
+        dispatch({ type: "clearCart" });
+        setDone(local);
+      } catch (e) {
+        setServerError(e instanceof Error ? e.message : "Gagal membuat pesanan. Coba lagi.");
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    // ---- demo path (no backend configured) ----
     if (method === "transfer" && !proof) return;
     const uniqueCode = method === "transfer" ? genUniqueCode() : 0;
     const transactionId = `trx-${Date.now()}`;
@@ -111,8 +223,8 @@ export function CheckoutModal({
         quantity: line.quantity,
         rewardPoints: line.rewardPoints,
       })),
-      startDate: new Date().toISOString().slice(0, 10),
-      endDate: new Date(Date.now() + 86400000).toISOString().slice(0, 10),
+      startDate: today,
+      endDate: tomorrow,
       subtotal: totals.subtotal,
       pointsDiscount: totals.pointsDiscount,
       total: totals.total,
@@ -382,12 +494,21 @@ export function CheckoutModal({
               </p>
             )}
 
+            {serverError && (
+              <p
+                role="alert"
+                className="border border-alert/30 bg-alert-soft p-2.5 text-[11px] font-semibold text-alert"
+              >
+                {serverError}
+              </p>
+            )}
+
             <Button
               className="w-full rounded-full"
-              onClick={submit}
-              disabled={method === "transfer" && !proof}
+              onClick={() => void submit()}
+              disabled={submitting || (!isBackendEnabled() && method === "transfer" && !proof)}
             >
-              Buat Pesanan & Ajukan Pembayaran
+              {submitting ? "Memproses…" : "Buat Pesanan & Ajukan Pembayaran"}
             </Button>
             <p className="text-center text-[10px] text-muted-foreground">
               Total transfer akhir: {formatRupiah(transferTotal)} (kode unik ditambahkan otomatis).
